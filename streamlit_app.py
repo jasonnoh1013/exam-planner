@@ -5,7 +5,6 @@
 #  - 계산(1~3번)은 PC 버전 planner_app.py 와 똑같고, 화면(4번)만 Streamlit으로 바꿨다.
 # =====================================================================
 import json
-import os
 from datetime import date, timedelta
 
 import pandas as pd
@@ -14,23 +13,29 @@ import streamlit as st
 WEEKDAY = ["월", "화", "수", "목", "금", "토", "일"]
 COLORS = ["#2563eb", "#c8371e", "#7c3aed", "#0e8a7a", "#b7791f", "#db2777", "#475569", "#4d7c0f", "#0369a1"]
 CONF_RATE = {"쉬워함": 0.8, "보통": 1.0, "어려워함": 1.25}
-DATA_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "planner_web_data.json")
 
 
 # ---------------------------------------------------------------------
-# 1. 처음 데이터 (planner_data.json 이 없을 때 사용)
+# 1. 처음 데이터
+#    - EMPTY: 앱을 처음 열면 이 빈 상태에서 시작한다 (사람마다 따로)
+#    - SAMPLE: "예시로 채워 보기" 버튼을 누르면 쓰는 예시 (신일고 1학년 2학기 기말)
 # ---------------------------------------------------------------------
-DEFAULT = {
+BASIC_SETTINGS = {
+    "wake": "07:00", "sleep": 7.5,
+    "school_from": "08:00", "school_to": "16:30",
+    "weekday_start": "17:00", "weekend_start": "09:00",
+    "dinner_from": "18:30", "dinner_to": "19:10",
+    "lunch_from": "12:00", "lunch_to": "13:00",
+    "weekday_max": 4, "weekend_max": 8,
+}
+EMPTY = {"start": "", "career": "", "settings": BASIC_SETTINGS, "academies": [], "subjects": [],
+         "checks": {}, "setup_done": False}
+NEW_MATERIAL = ["교과서·학습지", 3, 2, ""]       # 새 과목에 처음 넣어 주는 시험 자료
+
+SAMPLE = {
     "start": "2026-11-23",
     "career": "컴공",
-    "settings": {
-        "wake": "07:15", "sleep": 7.25,
-        "school_from": "08:00", "school_to": "16:30",
-        "weekday_start": "17:00", "weekend_start": "09:00",
-        "dinner_from": "18:30", "dinner_to": "19:10",
-        "lunch_from": "12:00", "lunch_to": "13:00",
-        "weekday_max": 4, "weekend_max": 8,
-    },
+    "settings": dict(BASIC_SETTINGS, wake="07:15", sleep=7.25),
     # days, hw_day: 월=0 ... 일=6  /  homework: 일주일 숙제 시간
     "academies": [
         {"name": "수학 학원", "subject": "공통수학", "days": [5, 6], "from": "13:30", "to": "17:30", "homework": 4, "hw_day": 5},
@@ -66,20 +71,12 @@ DEFAULT = {
          "materials": [["코들+교과서", 2, 1, "코들 문제와 교과서"]]},
     ],
     "checks": {},   # 완료한 칸: "날짜|시" -> 할 일 key
+    "setup_done": True,
 }
 
 
-def load_data():
-    try:
-        with open(DATA_FILE, encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return json.loads(json.dumps(DEFAULT))       # 깊은 복사
-
-
-def save_data(data):
-    with open(DATA_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+def fresh(d):
+    return json.loads(json.dumps(d))            # 깊은 복사 (원본이 안 바뀌게)
 
 
 # ---------------------------------------------------------------------
@@ -334,6 +331,9 @@ def tint(color, amount):
 
 # ---------------------------------------------------------------------
 # 4. 화면 (Streamlit)
+#    - 처음 열면: 5단계 시작 설정 (빈 상태에서 하나씩 입력)
+#    - 다 끝나면: 시간표 / 설정 고치기 / 과목·자료 탭
+#    - 데이터는 그 사람 화면(세션)에만 있다. 남기고 싶으면 파일로 저장 -> 다음에 불러오기
 # ---------------------------------------------------------------------
 st.set_page_config(page_title="시험·수행 플래너", page_icon="🗓️", layout="wide")
 st.markdown("""<style>
@@ -341,95 +341,257 @@ st.markdown("""<style>
 h1{letter-spacing:-.02em}
 </style>""", unsafe_allow_html=True)            # 여백만 조금 다듬는 한 줄
 
-if "data" not in st.session_state:              # 처음 열 때 저장된 데이터 불러오기
-    st.session_state.data = load_data()
+if "data" not in st.session_state:              # 처음 열면 빈 상태
+    st.session_state.data = fresh(EMPTY)
+    st.session_state.step = 1
 data = st.session_state.data
-names = [s["name"] for s in data["subjects"]]
 WD_LABEL = [w + "요일" for w in WEEKDAY]
+STEPS = ["시작일", "생활 시간", "과목·시험", "학원", "확인"]
+
+
+def go(step):
+    st.session_state.step = step
+    st.rerun()
+
+
+def clean_time(v, default):
+    """'9:30', '09:30' -> '09:30'. 이상하면 default"""
+    try:
+        return to_hhmm(to_min(v))
+    except (ValueError, AttributeError):
+        return default
+
+
+def iso(v):
+    """표에서 나온 날짜(Timestamp/date/빈칸) -> '2026-12-07' 또는 ''"""
+    if v is None or (not isinstance(v, date) and pd.isna(v)):
+        return ""
+    return pd.Timestamp(v).date().isoformat()
+
+
+# ---------- 입력 화면 조각들 (시작 설정과 '설정 고치기' 탭에서 같이 쓴다) ----------
+def ui_start(key):
+    return st.date_input("계획 시작일 (보통 오늘)", to_date(data["start"]) or date.today(),
+                         format="YYYY-MM-DD", key=key + "start")
+
+
+def ui_life(key):
+    s = data["settings"]
+    tm = lambda k: pd.to_datetime(s[k], format="%H:%M").time()
+    c = st.columns(4)
+    v = {"school_from": c[0].time_input("등교", tm("school_from"), key=key + "sf"),
+         "school_to": c[1].time_input("하교", tm("school_to"), key=key + "st"),
+         "weekday_start": c[2].time_input("평일 공부 시작", tm("weekday_start"), key=key + "ws"),
+         "weekend_start": c[3].time_input("주말 공부 시작", tm("weekend_start"), key=key + "es")}
+    c = st.columns(4)
+    v["wake"] = c[0].time_input("일어나는 시간", tm("wake"), key=key + "wk")
+    out = {k: t.strftime("%H:%M") for k, t in v.items()}
+    out["sleep"] = float(c[1].number_input("자는 시간(시간)", 5.0, 10.0, float(s["sleep"]), 0.25, key=key + "sl"))
+    out["weekday_max"] = int(c[2].number_input("평일 최대 공부(시간)", 1, 10, int(s["weekday_max"]), key=key + "wm"))
+    out["weekend_max"] = int(c[3].number_input("주말 최대 공부(시간)", 1, 14, int(s["weekend_max"]), key=key + "em"))
+    return out
+
+
+def ui_subjects(key):
+    st.caption("한 줄에 한 과목. **위에 있을수록 중요한 과목**이야. 맨 아래 빈 줄을 눌러서 추가해.")
+    df = pd.DataFrame({
+        "과목": pd.Series([x["name"] for x in data["subjects"]], dtype="object"),
+        "시험 날짜": pd.to_datetime(pd.Series([x["exam"] or None for x in data["subjects"]], dtype="object")),
+        "교시": pd.Series([str(x["period"]) for x in data["subjects"]], dtype="object"),
+        "난이도": pd.Series([x["conf"] for x in data["subjects"]], dtype="object"),
+        "막판(마지막 주만)": pd.Series([bool(x.get("cram")) for x in data["subjects"]], dtype="bool"),
+        "시험 범위": pd.Series([x["range"] for x in data["subjects"]], dtype="object"),
+    })
+    edit = st.data_editor(df, num_rows="dynamic", width="stretch", hide_index=True, key=key + "subj",
+        column_config={"과목": st.column_config.TextColumn(required=True),
+                       "시험 날짜": st.column_config.DateColumn(format="YYYY-MM-DD"),
+                       "난이도": st.column_config.SelectboxColumn(options=list(CONF_RATE), default="보통"),
+                       "막판(마지막 주만)": st.column_config.CheckboxColumn(default=False),
+                       "시험 범위": st.column_config.TextColumn(width="large")})
+    old = {x["name"]: x for x in data["subjects"]}
+    out, seen = [], set()
+    for _, r in edit.iterrows():
+        name = str(r["과목"] or "").strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        o = old.get(name, {})
+        out.append({"name": name, "exam": iso(r["시험 날짜"]), "period": str(r["교시"] or ""),
+                    "conf": r["난이도"] if r["난이도"] in CONF_RATE else "보통",
+                    "cram": bool(r["막판(마지막 주만)"]), "range": str(r["시험 범위"] or ""),
+                    "career": o.get("career", False), "materials": o.get("materials", [list(NEW_MATERIAL)])})
+    return out
+
+
+def ui_academies(key):
+    st.caption("학원이 있는 과목은 학원 숙제만 넣어 줘. 학원이 없으면 비워 두고 넘어가면 돼.")
+    rows = data["academies"]
+    df = pd.DataFrame({
+        "이름": pd.Series([a["name"] for a in rows], dtype="object"),
+        "과목": pd.Series([a.get("subject", "") for a in rows], dtype="object"),
+        "수업 요일": pd.Series([",".join(WEEKDAY[d] for d in a["days"]) for a in rows], dtype="object"),
+        "시작": pd.Series([a["from"] for a in rows], dtype="object"),
+        "끝": pd.Series([a["to"] for a in rows], dtype="object"),
+        "숙제(시간/주)": pd.Series([int(a.get("homework", 2)) for a in rows], dtype="int64"),
+        "숙제 마감": pd.Series([WD_LABEL[int(a.get("hw_day", 5))] for a in rows], dtype="object"),
+    })
+    edit = st.data_editor(df, num_rows="dynamic", width="stretch", hide_index=True, key=key + "acad",
+        column_config={"과목": st.column_config.SelectboxColumn(options=[x["name"] for x in data["subjects"]]),
+                       "수업 요일": st.column_config.TextColumn(help="예: 토,일"),
+                       "시작": st.column_config.TextColumn(help="예: 13:30"),
+                       "끝": st.column_config.TextColumn(help="예: 17:30"),
+                       "숙제(시간/주)": st.column_config.NumberColumn(min_value=0, max_value=20, default=2),
+                       "숙제 마감": st.column_config.SelectboxColumn(options=WD_LABEL, default="토요일")})
+    out = []
+    for _, r in edit.iterrows():
+        name = str(r["이름"] or "").strip()
+        if not name:
+            continue
+        hw = r["숙제(시간/주)"]
+        out.append({"name": name, "subject": r["과목"] or "",
+                    "days": [WEEKDAY.index(x.strip()) for x in str(r["수업 요일"] or "").split(",") if x.strip() in WEEKDAY],
+                    "from": clean_time(r["시작"], "18:00"), "to": clean_time(r["끝"], "22:00"),
+                    "homework": int(hw) if pd.notna(hw) else 2,
+                    "hw_day": WD_LABEL.index(r["숙제 마감"]) if r["숙제 마감"] in WD_LABEL else 5})
+    return out
+
+
+def ui_file(save=True):
+    """파일로 저장 / 불러오기 (웹 앱은 창을 닫으면 입력이 사라지니까)"""
+    c = st.columns(2)
+    if save:
+        c[0].download_button("💾 내 계획 파일로 저장", json.dumps(data, ensure_ascii=False, indent=2),
+                             file_name="my_planner.json", mime="application/json")
+    up = c[1].file_uploader("📂 저장한 파일 불러오기", type="json", label_visibility="collapsed")
+    if up is not None and st.session_state.get("loaded") != up.name + str(up.size):
+        try:
+            loaded = json.load(up)
+            loaded.setdefault("checks", {})
+            loaded["setup_done"] = True
+            st.session_state.data = loaded
+            st.session_state.loaded = up.name + str(up.size)
+            st.rerun()
+        except ValueError:
+            c[1].error("이 파일은 플래너 파일이 아니야.")
+
 
 st.title("시험·수행 플래너")
 st.caption("시험 전날까지 1시간 단위로 자동 배치 · 파이썬(Streamlit)으로 만든 웹 앱")
 
-tab_plan, tab_start, tab_subj = st.tabs(["🗓️ 시간표", "⚙️ 시작 설정", "📚 과목·자료"])
+# =====================================================================
+#  A. 시작 설정 (처음 열었을 때)
+# =====================================================================
+if not data.get("setup_done"):
+    step = st.session_state.step
+    st.progress(step / len(STEPS), text=f"시작 설정 {step}/{len(STEPS)} · {STEPS[step - 1]}")
 
-# ---------------- 시작 설정 탭 ----------------
+    if step == 1:
+        st.subheader("1. 언제부터 계획을 짤까?")
+        start_in = ui_start("w")
+        st.caption("계획은 시작일부터 **첫 시험 전날**까지 짜여.")
+        if st.button("다음 →", type="primary"):
+            data["start"] = start_in.isoformat()
+            go(2)
+        st.divider()
+        st.markdown("이미 저장해 둔 파일이 있거나, 먼저 구경만 하고 싶으면:")
+        ui_file(save=False)
+        if st.button("예시로 채워 보기 (신일고 1학년 기말 예시)"):
+            st.session_state.data = fresh(SAMPLE)
+            st.rerun()
+
+    elif step == 2:
+        st.subheader("2. 생활 시간 (공부를 넣지 않는 시간)")
+        life = ui_life("w")
+        c = st.columns([1, 1, 6])
+        if c[0].button("← 이전"):
+            data["settings"].update(life); go(1)
+        if c[1].button("다음 →", type="primary"):
+            data["settings"].update(life); go(3)
+
+    elif step == 3:
+        st.subheader("3. 과목 · 시험 일정 · 시험 범위")
+        subs = ui_subjects("w")
+        c = st.columns([1, 1, 6])
+        if c[0].button("← 이전"):
+            data["subjects"] = subs; go(2)
+        if c[1].button("다음 →", type="primary"):
+            if not any(to_date(x["exam"]) for x in subs):
+                st.error("시험 날짜가 있는 과목을 하나 이상 넣어 줘.")
+            else:
+                data["subjects"] = subs; go(4)
+
+    elif step == 4:
+        st.subheader("4. 학원 (있으면)")
+        acads = ui_academies("w")
+        c = st.columns([1, 1, 6])
+        if c[0].button("← 이전"):
+            data["academies"] = acads; go(3)
+        if c[1].button("다음 →", type="primary"):
+            data["academies"] = acads; go(5)
+
+    else:
+        st.subheader("5. 확인")
+        start, end = plan_range(data)
+        s = data["settings"]
+        st.markdown(
+            f"- 계획 기간: **{show(start)} ~ {show(end)}** ({(end - start).days + 1}일)\n"
+            f"- 기상 {s['wake']} · 취침 {to_hhmm(bedtime(data))} · 평일 최대 {s['weekday_max']}시간 · 주말 최대 {s['weekend_max']}시간\n"
+            f"- 과목 {len(data['subjects'])}개: " + ", ".join(x["name"] for x in data["subjects"]) + "\n"
+            f"- 학원 {len(data['academies'])}개" + (": " + ", ".join(a["name"] for a in data["academies"]) if data["academies"] else ""))
+        for msg in find_issues(data):
+            st.warning("확인해 줘: " + msg)
+        c = st.columns([1, 2, 5])
+        if c[0].button("← 이전"):
+            go(4)
+        if c[1].button("계획표 만들기 ✨", type="primary"):
+            data["setup_done"] = True
+            st.rerun()
+    st.stop()                                     # 시작 설정 중에는 아래 화면을 안 그린다
+
+# =====================================================================
+#  B. 계획표 화면 (시작 설정을 끝낸 뒤)
+# =====================================================================
+tab_plan, tab_start, tab_subj = st.tabs(["🗓️ 시간표", "⚙️ 설정 고치기", "📚 과목·자료"])
+
+# ---------------- 설정 고치기 탭 ----------------
 with tab_start:
-    st.subheader("계획표 만들기 전에 5가지만 정하자")
-    s = data["settings"]
-
     st.markdown("**1. 계획 시작일**")
-    start_in = st.date_input("시작일", to_date(data["start"]) or date.today(), format="YYYY-MM-DD")
-
-    st.markdown("**2. 고정 일정** (공부를 넣지 않는 시간)")
-    tm = lambda key: pd.to_datetime(s[key], format="%H:%M").time()
-    c = st.columns(4)
-    school_from = c[0].time_input("등교", tm("school_from"))
-    school_to = c[1].time_input("하교", tm("school_to"))
-    wd_start = c[2].time_input("평일 공부 시작", tm("weekday_start"))
-    we_start = c[3].time_input("주말 공부 시작", tm("weekend_start"))
-    c = st.columns(4)
-    wake = c[0].time_input("일어나는 시간", tm("wake"))
-    sleep = c[1].number_input("자는 시간(시간)", 6.0, 10.0, float(s["sleep"]), 0.25)
-    wd_max = c[2].number_input("평일 최대 공부(시간)", 1, 10, int(s["weekday_max"]))
-    we_max = c[3].number_input("주말 최대 공부(시간)", 1, 14, int(s["weekend_max"]))
-
-    st.markdown("학원")
-    acad_df = pd.DataFrame([{
-        "이름": a["name"], "과목": a.get("subject", ""), "시작": a["from"], "끝": a["to"],
-        "숙제(시간/주)": int(a.get("homework", 2)), "숙제 마감": WD_LABEL[int(a.get("hw_day", 5))],
-        "수업 요일": ",".join(WEEKDAY[d] for d in a["days"])} for a in data["academies"]])
-    acad_edit = st.data_editor(acad_df, num_rows="dynamic", use_container_width=True, hide_index=True,
-        column_config={"과목": st.column_config.SelectboxColumn(options=names),
-                       "숙제 마감": st.column_config.SelectboxColumn(options=WD_LABEL),
-                       "수업 요일": st.column_config.TextColumn(help="예: 토,일")})
-
-    st.markdown("**3~5. 과목별 난이도·막판 / 시험 일정 / 시험 범위**")
-    exam_df = pd.DataFrame([{
-        "과목": x["name"], "난이도": x["conf"], "막판(마지막 주만)": bool(x.get("cram")),
-        "시험 날짜": to_date(x["exam"]), "교시": str(x["period"]), "시험 범위": x["range"]} for x in data["subjects"]])
-    exam_edit = st.data_editor(exam_df, use_container_width=True, hide_index=True, disabled=["과목"],
-        column_config={"난이도": st.column_config.SelectboxColumn(options=list(CONF_RATE)),
-                       "시험 날짜": st.column_config.DateColumn(format="YYYY-MM-DD"),
-                       "시험 범위": st.column_config.TextColumn(width="large")})
-
-    if st.button("계획표 만들기", type="primary"):
-        hm = lambda t: t.strftime("%H:%M")
+    start_in = ui_start("t")
+    st.markdown("**2. 생활 시간**")
+    life = ui_life("t")
+    st.markdown("**3. 과목 · 시험 일정 · 시험 범위**")
+    subs = ui_subjects("t")
+    st.markdown("**4. 학원**")
+    acads = ui_academies("t")
+    if st.button("바꾼 내용으로 다시 만들기", type="primary"):
         data["start"] = start_in.isoformat()
-        s.update({"school_from": hm(school_from), "school_to": hm(school_to), "weekday_start": hm(wd_start),
-                  "weekend_start": hm(we_start), "wake": hm(wake), "sleep": float(sleep),
-                  "weekday_max": int(wd_max), "weekend_max": int(we_max)})
-        data["academies"] = [{
-            "name": r["이름"] or "학원", "subject": r["과목"] or "", "from": r["시작"], "to": r["끝"],
-            "homework": int(r["숙제(시간/주)"] or 2), "hw_day": WD_LABEL.index(r["숙제 마감"]) if r["숙제 마감"] in WD_LABEL else 5,
-            "days": [WEEKDAY.index(x.strip()) for x in str(r["수업 요일"] or "").split(",") if x.strip() in WEEKDAY]}
-            for _, r in acad_edit.iterrows() if str(r["이름"] or "").strip()]
-        for x, (_, r) in zip(data["subjects"], exam_edit.iterrows()):
-            x["conf"], x["cram"] = r["난이도"], bool(r["막판(마지막 주만)"])
-            x["exam"] = r["시험 날짜"].isoformat() if pd.notna(r["시험 날짜"]) else ""
-            x["period"], x["range"] = str(r["교시"] or ""), str(r["시험 범위"] or "")
-        save_data(data)
-        st.success("저장했어! 시간표 탭을 눌러 봐.")
+        data["settings"].update(life)
+        data["subjects"], data["academies"] = subs, acads
+        st.rerun()
+    st.divider()
+    ui_file()
+    if st.button("처음부터 다시 (입력 모두 지우기)"):
+        st.session_state.data = fresh(EMPTY)
+        st.session_state.step = 1
+        st.rerun()
 
 # ---------------- 과목·자료 탭 ----------------
 with tab_subj:
+    names = [s["name"] for s in data["subjects"]]
     data["career"] = st.text_input("목표 진로", data.get("career", ""))
-    st.caption("위에서부터 중요한 순서야. 순위 숫자를 바꾸면 순서가 바뀌어.")
+    st.caption("위에서부터 중요한 순서야. 순위 숫자를 바꾸면 순서가 바뀌어. 시험 자료(학습지, 교과서 등)를 과목마다 넣어 줘.")
     for i, x in enumerate(data["subjects"]):
         with st.expander(f"{i + 1}순위 · {x['name']}  ({x['conf']}{', 진로 관련' if x.get('career') else ''})"):
             c = st.columns([1, 1, 2])
             new_rank = c[0].number_input("순위", 1, len(names), i + 1, key=f"rank{i}")
             x["career"] = c[1].checkbox("진로 관련 (x1.2)", bool(x.get("career")), key=f"car{i}")
             mats = pd.DataFrame(x["materials"], columns=["시험 자료", "1회독 시간", "회독 수", "팁"])
-            edited = st.data_editor(mats, num_rows="dynamic", use_container_width=True, hide_index=True, key=f"mat{i}")
+            edited = st.data_editor(mats, num_rows="dynamic", width="stretch", hide_index=True, key=f"mat{i}")
             x["materials"] = [[r["시험 자료"], float(r["1회독 시간"] or 1), int(r["회독 수"] or 1), r["팁"] or ""]
                               for _, r in edited.iterrows() if str(r["시험 자료"] or "").strip()]
             if new_rank != i + 1:
                 data["subjects"].insert(new_rank - 1, data["subjects"].pop(i))
-                save_data(data)
                 st.rerun()
-    if st.button("과목 저장", type="primary"):
-        save_data(data)
-        st.success("저장했어!")
 
 # ---------------- 시간표 탭 ----------------
 with tab_plan:
@@ -473,7 +635,7 @@ with tab_plan:
             return f"background-color:{tint(c, 0.16)};color:#141414;font-weight:600;border-left:4px solid {c}"
         return ""
     st.dataframe(df.style.apply(lambda col: [paint(c) for c in cdf[col.name]], axis=0),
-                 use_container_width=True, height=36 * (r1 - r0 + 2))
+                 width="stretch", height=36 * (r1 - r0 + 2))
 
     # 칸 자세히 보기
     st.markdown("**칸 자세히 보기**")
@@ -495,7 +657,6 @@ with tab_plan:
                     data["checks"].pop(key, None)
                 else:
                     data["checks"][key] = t["key"]
-                save_data(data)
                 st.rerun()
     else:
         c[1].info("이 날은 공부 칸이 없어.")
