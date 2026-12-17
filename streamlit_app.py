@@ -346,7 +346,7 @@ if "data" not in st.session_state:              # 처음 열면 빈 상태
     st.session_state.step = 1
 data = st.session_state.data
 WD_LABEL = [w + "요일" for w in WEEKDAY]
-STEPS = ["시작일", "생활 시간", "과목·시험", "학원", "확인"]
+STEPS = ["시작일", "생활 시간", "과목·시험", "과목 순위", "학원", "확인"]
 
 
 def go(step):
@@ -393,7 +393,8 @@ def ui_life(key):
 
 
 def ui_subjects(key):
-    st.caption("한 줄에 한 과목. **위에 있을수록 중요한 과목**이야. 맨 아래 빈 줄을 눌러서 추가해.")
+    st.caption("한 줄에 한 과목. 맨 아래 빈 줄을 눌러서 추가해. "
+               + ("중요한 순서는 다음 단계에서 정해." if key == "w" else "중요한 순서는 📚 과목·자료 탭에서 바꿔."))
     df = pd.DataFrame({
         "과목": pd.Series([x["name"] for x in data["subjects"]], dtype="object"),
         "시험 날짜": pd.to_datetime(pd.Series([x["exam"] or None for x in data["subjects"]], dtype="object")),
@@ -421,6 +422,24 @@ def ui_subjects(key):
                     "cram": bool(r["막판(마지막 주만)"]), "range": str(r["시험 범위"] or ""),
                     "career": o.get("career", False), "materials": o.get("materials", [list(NEW_MATERIAL)])})
     return out
+
+
+def ui_rank(key):
+    """과목 순위 정하기: ▲▼ 버튼으로 순서를 바꾼다 (위에 있을수록 중요 = 공부 시간 더)"""
+    subs = data["subjects"]
+    st.caption("**위에 있을수록 중요한 과목**이야. 1순위는 공부 시간 1.5배, 마지막 순위는 1.0배로 계산돼. "
+               "진로와 관련된 과목에 체크하면 1.2배를 더 줘.")
+    for i, x in enumerate(subs):
+        c = st.columns([1, 4, 3, 1, 1])
+        c[0].markdown(f"**{i + 1}순위**")
+        c[1].markdown(f"**{x['name']}** · {x['conf']}")
+        x["career"] = c[2].checkbox("진로 관련 (×1.2)", bool(x.get("career")), key=f"{key}car_{x['name']}")
+        if c[3].button("▲", key=f"{key}up_{x['name']}", disabled=(i == 0)):
+            subs[i - 1], subs[i] = subs[i], subs[i - 1]
+            st.rerun()
+        if c[4].button("▼", key=f"{key}dn_{x['name']}", disabled=(i == len(subs) - 1)):
+            subs[i + 1], subs[i] = subs[i], subs[i + 1]
+            st.rerun()
 
 
 def ui_academies(key):
@@ -521,28 +540,37 @@ if not data.get("setup_done"):
                 data["subjects"] = subs; go(4)
 
     elif step == 4:
-        st.subheader("4. 학원 (있으면)")
+        st.subheader("4. 과목 순위 정하기")
+        ui_rank("w")
+        c = st.columns([1, 1, 6])
+        if c[0].button("← 이전"):
+            go(3)
+        if c[1].button("다음 →", type="primary"):
+            go(5)
+
+    elif step == 5:
+        st.subheader("5. 학원 (있으면)")
         acads = ui_academies("w")
         c = st.columns([1, 1, 6])
         if c[0].button("← 이전"):
-            data["academies"] = acads; go(3)
+            data["academies"] = acads; go(4)
         if c[1].button("다음 →", type="primary"):
-            data["academies"] = acads; go(5)
+            data["academies"] = acads; go(6)
 
     else:
-        st.subheader("5. 확인")
+        st.subheader("6. 확인")
         start, end = plan_range(data)
         s = data["settings"]
         st.markdown(
             f"- 계획 기간: **{show(start)} ~ {show(end)}** ({(end - start).days + 1}일)\n"
             f"- 기상 {s['wake']} · 취침 {to_hhmm(bedtime(data))} · 평일 최대 {s['weekday_max']}시간 · 주말 최대 {s['weekend_max']}시간\n"
-            f"- 과목 {len(data['subjects'])}개: " + ", ".join(x["name"] for x in data["subjects"]) + "\n"
+            f"- 과목 순위: " + " > ".join(x["name"] for x in data["subjects"]) + "\n"
             f"- 학원 {len(data['academies'])}개" + (": " + ", ".join(a["name"] for a in data["academies"]) if data["academies"] else ""))
         for msg in find_issues(data):
             st.warning("확인해 줘: " + msg)
         c = st.columns([1, 2, 5])
         if c[0].button("← 이전"):
-            go(4)
+            go(5)
         if c[1].button("계획표 만들기 ✨", type="primary"):
             data["setup_done"] = True
             st.rerun()
